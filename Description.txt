@@ -1,0 +1,1 @@
+Install cajonera - File explorer: fast, lightweight and modern built with Rust and Rune.

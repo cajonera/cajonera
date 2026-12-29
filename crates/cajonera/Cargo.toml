@@ -1,0 +1,85 @@
+[package]
+name = "cajonera"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Cajonera: a native file manager built with Rust and Rune."
+
+[[bin]]
+name = "cajonera"
+path = "src/main.rs"
+
+[features]
+hot = ["rune/hot"]
+smoke = ["rune/tooling"]
+
+[dependencies]
+rune-settings = { path = "../../vendor/rune-settings" }
+rune-updater = { path = "../../vendor/rune-updater" }
+rune = { workspace = true, features = [
+    "accessibility",
+    "cpu-boot",
+    "desktop-shell",
+    "dx12-backend",
+    "embedded-fonts",
+    "media",
+    "native-file-dialog",
+    "partial-damage",
+    "png",
+    # "retained-paint" omitted on this pin due to span mismatch with virtual-list in debug builds.
+    "svg",
+    "text-edit",
+    "text-full",
+    "virtual-list",
+    "wayland-csd-frame",
+    "wayland-csd-title",
+    "windows-media",
+    "x11",
+] }
+cajonera-core.workspace = true
+# Containers used by views::files::details (Table + TableState). Same Rune repo and rev.
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "36b98c2d02782d209774e35ad6b7cc9a9741c94d", default-features = false, features = ["table"] }
+
+# i18n
+rust-i18n.workspace = true
+sys-locale.workspace = true
+
+# state / persistence
+fastrand.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+# logging
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+# formatting / mime
+human_bytes.workspace = true
+jiff.workspace = true
+mime_guess.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+
+[target.'cfg(unix)'.dependencies]
+# icon theme lookup and launching
+freedesktop-icons.workspace = true
+open.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent", "NSScreen"] }
+rune = { workspace = true, features = ["metal-backend", "metal-wgsl-compiler"] }
+
+[target.'cfg(windows)'.dependencies]
+cajonera-winshare.workspace = true
+open.workspace = true
+
+[dev-dependencies]
+# Parallel WIP in src/theme_icons.rs tests uses tempdir fixtures.
+tempfile.workspace = true
+
+[lints]
+workspace = true

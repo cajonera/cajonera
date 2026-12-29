@@ -1,0 +1,522 @@
+//! Blocking launch work. The UI only installs a completed workspace.
+use crate::state::{AppState, Startup, home_dir, restore_mode};
+use cajonera_core::{
+    CoreHandle,
+    config::{ConfigFile, Issue, Paths, SessionStore, Severity},
+    fsops::{Journal, JournalRecovery},
+    session::{self, RestoreOutcome, SessionRestoreMode},
+};
+use std::path::PathBuf;
+
+pub struct Launch {
+    pub core: Option<CoreHandle>,
+    pub home: PathBuf,
+    pub paths: Option<Paths>,
+    pub config: Option<ConfigFile>,
+    pub recovery: Option<JournalRecovery>,
+    pub restored: bool,
+    pub outcome: RestoreOutcome,
+    pub windows: Vec<cajonera_core::WindowSnapshot>,
+    pub notices: Vec<String>,
+    pub places: crate::views::sidebar::SidebarView,
+    pub bookmarks: cajonera_core::bookmarks::BookmarkLibrary,
+    pub tags: cajonera_core::tags::TagLibrary,
+    pub recents: cajonera_core::tags::RecentFolders,
+    pub folder_views: cajonera_core::folder_views::LoadedFolderViews,
+    pub recent_files: cajonera_core::tags::RecentFiles,
+    pub custom_actions: cajonera_core::custom_actions::ActionLibrary,
+    pub kdeconnect_available: bool,
+    /// Where a `--pick` window starts.
+    pub picker: Option<crate::picker::ResolvedInitial>,
+}
+
+/// Only the initial explorer reads the process session and recovers the journal.
+pub(crate) enum SessionStart {
+    Detach,
+    Restore(Box<cajonera_core::WindowSnapshot>),
+}
+
+fn load(
+    home: Option<PathBuf>,
+    paths: Option<Paths>,
+    wake: Option<rune::Waker>,
+    requested: Option<PathBuf>,
+    initial: Option<SessionStart>,
+    picker: Option<crate::picker::PickerRequest>,
+) -> Result<Launch, String> {
+    let home = home
+        .or_else(home_dir)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let paths = paths.or_else(|| Paths::discover().ok());
+    let mut notices = Vec::new();
+    let mut options = cajonera_core::Config::default();
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        options.thumbnail_renderer = crate::preview_worker::thumbnail;
+    }
+    let mut mode = SessionRestoreMode::Home;
+    let mut config = None;
+    let mut recovery = None;
+    let mut snapshot = None;
+    let mut bookmarks = cajonera_core::bookmarks::BookmarkLibrary::default();
+    let mut tags = cajonera_core::tags::TagLibrary::with_defaults();
+    let mut recents = cajonera_core::tags::RecentFolders::default();
+    let mut folder_views = cajonera_core::folder_views::LoadedFolderViews::default();
+    let mut recent_files = cajonera_core::tags::RecentFiles::default();
+    let mut picker_dirs = cajonera_core::picker::PickerDirs::default();
+    let mut picker_start = None;
+    let mut custom_actions = cajonera_core::custom_actions::ActionLibrary::default();
+    if let Some(paths) = &paths {
+        if std::env::current_exe()
+            .ok()
+            .and_then(|exe| Paths::portable_for_exe(&exe))
+            .as_ref()
+            == Some(paths)
+        {
+            for dir in [paths.config_dir(), paths.state_dir(), paths.cache_dir()] {
+                let result = std::fs::create_dir_all(dir).and_then(|()| {
+                    let probe =
+                        dir.join(format!(".cajonera-write-check-{:016x}", fastrand::u64(..)));
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&probe)
+                        .and_then(|file| {
+                            drop(file);
+                            std::fs::remove_file(probe)
+                        })
+                });
+                if let Err(error) = result {
+                    notices.push(format!(
+                        "Portable data directory {} is not writable: {error}",
+                        dir.display()
+                    ));
+                    break;
+                }
+            }
+        }
+        options.thumb_cache = Some(paths.cache_dir().join("thumbnails"));
+        options.global_index_cache = Some(paths.cache_dir().join("global-index.v1.bin"));
+        options.state_dir = Some(paths.state_dir().to_path_buf());
+        let mut file = ConfigFile::load(paths.config_file());
+        if picker.is_some() {
+            file.set_read_only();
+        }
+        notices.extend(config_notices(file.issues()));
+        mode = restore_mode(file.config());
+        config = Some(file);
+        bookmarks = if paths.bookmarks_file().exists() {
+            cajonera_core::bookmarks::BookmarkStore::new(paths.bookmarks_file()).load_or_default()
+        } else {
+            cajonera_core::bookmarks::BookmarkLibrary::starter()
+        };
+        tags = cajonera_core::tags::TagStore::new(paths.tags_file()).load();
+        recents = cajonera_core::tags::RecentsStore::new(paths.recents_file()).load();
+        folder_views =
+            cajonera_core::folder_views::FolderViewStore::new(paths.folder_views_file()).load();
+        recent_files = cajonera_core::tags::RecentsStore::new(paths.recent_files_file()).load();
+        custom_actions =
+            cajonera_core::custom_actions::ActionStore::new(paths.actions_dir()).load();
+        if picker.is_some() {
+            picker_dirs =
+                cajonera_core::picker::PickerDirsStore::new(paths.picker_dirs_file()).load();
+        } else if initial.is_none() {
+            match Journal::recover(paths.state_dir()) {
+                Ok(journal) => recovery = Some(journal),
+                Err(error) => {
+                    notices.push(format!("Could not read the operation journal: {error}"))
+                }
+            }
+            let loaded = SessionStore::new(paths.session_file()).load();
+            if let Some(notice) = loaded.notice {
+                notices.push(notice.to_string());
+            }
+            snapshot = loaded.snapshot;
+        }
+    } else {
+        notices.push("Configuration directory unavailable; using defaults".into());
+    }
+    match initial {
+        Some(SessionStart::Restore(window)) => {
+            mode = SessionRestoreMode::Last;
+            snapshot = Some((*window).into());
+        }
+        Some(SessionStart::Detach) => mode = SessionRestoreMode::Home,
+        None => {}
+    }
+    let restored =
+        picker.is_none() && snapshot.is_some() && matches!(mode, SessionRestoreMode::Last);
+    let windows = snapshot
+        .as_mut()
+        .filter(|_| restored)
+        .map(|session| std::mem::take(&mut session.windows))
+        .unwrap_or_default();
+    let mut outcome = if let Some(ref request) = picker {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| home.clone());
+        let resolved = crate::picker::resolve_initial(request, &picker_dirs, &home, &cwd);
+        let mut outcome = session::restore_from_toml(None, SessionRestoreMode::Home, &home);
+        outcome.workspace = session::Workspace::new();
+        outcome
+            .workspace
+            .open_tab(&resolved.dir, cajonera_core::ViewMode::Details);
+        picker_start = Some(resolved);
+        outcome
+    } else {
+        match snapshot {
+            Some(snapshot) => session::restore(&snapshot, mode, &home),
+            None => session::restore_from_toml(None, mode, &home),
+        }
+    };
+    if picker.is_none() {
+        // A command-line path is an explicit request to open the location.
+        if let Some(path) = requested.as_ref().filter(|path| path.is_absolute()) {
+            outcome.report.retain(|issue| {
+                !matches!(issue,
+                session::RestoreIssue::DeferredNetwork { original, .. } if original == path)
+            });
+        }
+        open_requested_folder(&mut outcome.workspace, restored, requested);
+    }
+    let places = crate::views::shell::discover_sidebar();
+    let kdeconnect_available = cajonera_core::kdeconnect::available();
+    let core = wake
+        .map(|w| CoreHandle::start(options, std::sync::Arc::new(crate::app::RuneWake(w))))
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    Ok(Launch {
+        core,
+        home,
+        paths,
+        config,
+        recovery,
+        restored,
+        outcome,
+        windows,
+        notices,
+        places,
+        bookmarks,
+        tags,
+        recents,
+        folder_views,
+        recent_files,
+        custom_actions,
+        kdeconnect_available,
+        picker: picker_start,
+    })
+}
+
+/// The configuration problems worth a toast. The rest only go to the log.
+fn config_notices(issues: &[Issue]) -> Vec<String> {
+    let (logged, shown): (Vec<_>, Vec<_>) = issues
+        .iter()
+        .partition(|issue| issue.severity == Severity::Info);
+    for issue in logged {
+        tracing::warn!("{issue}");
+    }
+    shown.into_iter().take(4).map(ToString::to_string).collect()
+}
+
+pub fn start(s: &mut AppState) {
+    s.startup = Startup::Running;
+    let home = s.home.clone();
+    let paths = s.paths.clone();
+    let wake = s.wake.clone();
+    let initial = s.windows.start.take();
+    let picker = s.picker.as_ref().map(|p| p.request.clone());
+    match rune::task::spawn_reply("cajonera-start", wake.clone(), move || {
+        load(
+            home,
+            paths,
+            wake,
+            if initial.is_none() && picker.is_none() {
+                requested_folder_from_args(std::env::args_os())
+            } else {
+                None
+            },
+            initial,
+            picker,
+        )
+    }) {
+        Ok(job) => s.launch = Some(job),
+        Err(error) => failed(s, error.to_string()),
+    }
+}
+
+fn failed(s: &mut AppState, error: String) {
+    s.startup = Startup::Pending;
+    if !s.windows.primary()
+        && let Some(window) = &s.window
+    {
+        window.close();
+    }
+    s.set_status(error.clone());
+    if let Some(pane) = s.shell.panes.first_mut() {
+        pane.content.state = crate::views::shell::PaneLoadState::Failed;
+        pane.content.error = Some(error);
+    }
+}
+
+pub fn poll(s: &mut AppState) -> bool {
+    let Some(reply) = s.launch.as_mut().and_then(|job| job.take()) else {
+        return false;
+    };
+    s.launch = None;
+    match reply.unwrap_or_else(|e| Err(e.to_string())) {
+        Ok(data) => crate::windows::loaded(s, data),
+        Err(error) => failed(s, error),
+    }
+    true
+}
+
+#[cfg(test)]
+pub fn load_fixture(s: &AppState) -> Launch {
+    load(s.home.clone(), s.paths.clone(), None, None, None, None).unwrap()
+}
+
+// %f / %1 supplies one absolute local path (or a file:// URI). Skip macOS
+// LaunchServices -psn_* arguments and leave Rune flags alone.
+fn requested_folder_from_args(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Option<PathBuf> {
+    for arg in args.into_iter().skip(1) {
+        if arg.to_str().is_some_and(|raw| raw.starts_with("-psn_")) {
+            continue;
+        }
+        return parse_requested_folder(arg);
+    }
+    None
+}
+
+fn parse_requested_folder(arg: std::ffi::OsString) -> Option<PathBuf> {
+    let path = if let Some(raw) = arg.to_str() {
+        if raw.starts_with('-') {
+            return None;
+        }
+        if let Some(uri_path) = parse_file_uri(raw) {
+            uri_path
+        } else {
+            normalize_shell_path(raw)
+        }
+    } else {
+        PathBuf::from(arg)
+    };
+    let path = if path.is_file() {
+        path.parent()?.to_path_buf()
+    } else {
+        path
+    };
+    path.is_absolute().then_some(path)
+}
+
+fn normalize_shell_path(raw: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        // Windows expands `"%1"` on drive roots like `C:\` into `"C:\"`, which
+        // CommandLineToArgvW parses as `C:"` because `\"` escapes the quote.
+        // Quotes are illegal in Windows paths, so a trailing `"` is always a
+        // trailing backslash.
+        if let Some(stripped) = raw.strip_suffix('"') {
+            let mut fixed = String::with_capacity(stripped.len() + 1);
+            fixed.push_str(stripped);
+            fixed.push('\\');
+            return PathBuf::from(fixed);
+        }
+        let bytes = raw.as_bytes();
+        if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return PathBuf::from(format!("{raw}\\"));
+        }
+    }
+    PathBuf::from(raw)
+}
+
+fn parse_file_uri(raw: &str) -> Option<PathBuf> {
+    let rest = raw
+        .get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("file://"))
+        .map(|_| &raw[7..])?;
+    let path_part = if let Some(after_localhost) = rest
+        .get(..9)
+        .filter(|host| host.eq_ignore_ascii_case("localhost"))
+        .map(|_| &rest[9..])
+        .filter(|tail| tail.starts_with('/'))
+    {
+        after_localhost
+    } else if rest.starts_with('/') {
+        rest
+    } else {
+        return None;
+    };
+    let decoded = percent_decode(path_part)?;
+    #[cfg(windows)]
+    {
+        let trimmed = decoded.strip_prefix('/').unwrap_or(&decoded);
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let mut win = trimmed.replace('/', "\\");
+            if win.len() == 2 {
+                win.push('\\');
+            }
+            return Some(PathBuf::from(win));
+        }
+    }
+    Some(PathBuf::from(decoded))
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = hex_val(bytes[i + 1]);
+            let lo = hex_val(bytes[i + 2]);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn open_requested_folder(
+    workspace: &mut session::Workspace,
+    restored: bool,
+    requested: Option<PathBuf>,
+) {
+    let Some(path) = requested.filter(|path| path.is_absolute()) else {
+        return;
+    };
+    if workspace
+        .active_pane()
+        .is_some_and(|pane| pane.nav.current == path)
+    {
+        return;
+    }
+    if !restored {
+        *workspace = session::Workspace::new();
+    }
+    workspace.open_tab(path, cajonera_core::ViewMode::Details);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn keys_from_another_version_never_become_toasts() {
+        let mut issues: Vec<_> = (0..6)
+            .map(|n| Issue::info(format!("future.key{n}"), "unknown key"))
+            .collect();
+        issues.push(Issue::warning("appearance.icon_size", "out of range"));
+        assert_eq!(
+            config_notices(&issues),
+            ["[appearance.icon_size] out of range"],
+            "a real problem is not crowded out"
+        );
+    }
+
+    #[test]
+    fn flags_and_relative_paths_are_ignored() {
+        assert_eq!(parse_requested_folder(OsString::from("--scene")), None);
+        assert_eq!(parse_requested_folder(OsString::from("relative/dir")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_uri_decodes_on_unix() {
+        assert_eq!(
+            parse_requested_folder(OsString::from("file:///tmp/M%C3%BAsica%20%23100%25")),
+            Some(PathBuf::from("/tmp/Música #100%"))
+        );
+        assert_eq!(
+            parse_requested_folder(OsString::from("file://localhost/tmp/docs")),
+            Some(PathBuf::from("/tmp/docs"))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_quote_and_file_uri_are_normalized() {
+        assert_eq!(
+            parse_requested_folder(OsString::from(r#"C:""#)),
+            Some(PathBuf::from(r"C:\"))
+        );
+        assert_eq!(
+            parse_requested_folder(OsString::from("D:")),
+            Some(PathBuf::from(r"D:\"))
+        );
+        assert_eq!(
+            parse_requested_folder(OsString::from(r#"C:\Users\Demo""#)),
+            Some(PathBuf::from(r"C:\Users\Demo\"))
+        );
+        assert_eq!(
+            parse_requested_folder(OsString::from("file:///C:/Users/Mi%20Carpeta")),
+            Some(PathBuf::from(r"C:\Users\Mi Carpeta"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_folder_replaces_only_the_default_tab() {
+        for restored in [false, true] {
+            let mut workspace = session::Workspace::new();
+            workspace.open_tab("/home", cajonera_core::ViewMode::Details);
+            for arg in [None, Some(PathBuf::from("--scene"))] {
+                open_requested_folder(&mut workspace, restored, arg);
+                assert_eq!(
+                    workspace.active_pane().unwrap().nav.current,
+                    PathBuf::from("/home")
+                );
+            }
+            let target = PathBuf::from("/tmp/Música #100%");
+            for _ in 0..2 {
+                open_requested_folder(&mut workspace, restored, Some(target.clone()));
+                assert_eq!(workspace.active_pane().unwrap().nav.current, target);
+                assert_eq!(workspace.tabs().len(), if restored { 2 } else { 1 });
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn requested_folder_decodes_file_uri_and_skips_macos_psn() {
+        use std::ffi::OsString;
+        assert_eq!(
+            requested_folder_from_args([
+                OsString::from("cajonera"),
+                OsString::from("-psn_0_123456"),
+                OsString::from("file:///Users/demo/M%C3%BAsica%202026"),
+            ]),
+            Some(PathBuf::from("/Users/demo/Música 2026"))
+        );
+        assert_eq!(
+            requested_folder_from_args([
+                OsString::from("cajonera"),
+                OsString::from("file://localhost/tmp/Folder%20A"),
+            ]),
+            Some(PathBuf::from("/tmp/Folder A"))
+        );
+        assert_eq!(
+            requested_folder_from_args([
+                OsString::from("cajonera"),
+                OsString::from("--scene"),
+                OsString::from("/tmp/ignored"),
+            ]),
+            None
+        );
+    }
+}
